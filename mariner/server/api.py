@@ -1,9 +1,10 @@
 import logging
 import os
 import subprocess
+import time
 import traceback
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import serial
 from flask import (
@@ -33,17 +34,28 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 api = Blueprint("api", __name__, url_prefix="/api")
 
-# Monotonic Z-derived layer estimate. Only updated when Z is near an integer
-# multiple of layer_height (exposure phase). During retract the Z reading is
-# meaningless for layer estimation, so we hold the last known value.
+# Last layer derived from Z, and when it was measured (time.monotonic). Z only
+# identifies a layer while that layer is being exposed, so between exposures we
+# hold the last known value.
 _last_z_layer: Optional[int] = None
+_last_z_layer_at: float = 0.0
 _last_z_total_bytes: Optional[int] = None
+
+# How close Z must be to a whole number of layers, as a fraction of a layer.
+_Z_LAYER_TOLERANCE = 0.1
+# Faster than any MSLA printer can expose, lift and lower. Used to tell real
+# progress between two polls from a lift, which is tens of layers high.
+_MAX_LAYERS_PER_SEC = 1.0
+# How long to hold the last layer without a new one. Past this, most likely
+# nobody was polling, and the byte position is the better guess.
+_Z_LAYER_MAX_AGE_SECS = 30.0
 
 
 def reset_progress_tracking() -> None:
-    """Clear progress tracking state (e.g. between tests)."""
-    global _last_z_layer, _last_z_total_bytes
+    """Clear progress tracking state (e.g. when no print is running)."""
+    global _last_z_layer, _last_z_layer_at, _last_z_total_bytes
     _last_z_layer = None
+    _last_z_layer_at = 0.0
     _last_z_total_bytes = None
 
 
@@ -52,39 +64,58 @@ def _layer_from_z_position(
     layer_height_mm: float,
     layer_count: int,
     total_bytes: int,
+    byte_layer: int,
 ) -> Optional[int]:
-    """Derive current exposed layer from Z. Returns None if Z not in exposure phase.
+    """Derive the layer being exposed from Z, or None if Z can't tell us.
 
-    MSLA printers retract Z between layers (lift → tilt → descend), so a poll
-    can catch Z mid-retract where Z is not near n*layer_height. In that case
-    we can't infer the layer and the caller should fall back to the last
-    known value.
+    MSLA printers lift the plate between layers, so a poll can catch Z anywhere
+    above the current layer. Most of those readings are not a whole number of
+    layers and are skipped, but some are by chance, and would read as a layer
+    far ahead of the real one. Two facts sort them out:
+
+    - The plate is never below the layer being exposed, so a Z lower than our
+      last layer proves that layer was wrong.
+    - A real layer is at most a few ahead of the last one, and can't be past
+      ``byte_layer``, because the firmware reads a layer from the file before
+      exposing it. One layer of slack, as on a Mars 3 the position sometimes
+      lags by that much.
     """
-    global _last_z_layer, _last_z_total_bytes
+    global _last_z_layer, _last_z_layer_at, _last_z_total_bytes
 
     if _last_z_total_bytes != total_bytes:
-        _last_z_layer = None
+        reset_progress_tracking()
         _last_z_total_bytes = total_bytes
 
     if z_pos_mm is None or z_pos_mm <= 0 or layer_height_mm <= 0:
         return _last_z_layer
 
     layer_float = z_pos_mm / layer_height_mm
-    nearest = round(layer_float)
-    tolerance = 0.1
-    if abs(layer_float - nearest) > tolerance:
-        return _last_z_layer
-    # Z above the last layer is a retract lift, not an exposure position.
-    if nearest > layer_count:
-        return _last_z_layer
+    now = time.monotonic()
+    elapsed_secs = now - _last_z_layer_at
+    last_layer = _last_z_layer
+    if last_layer is not None and (
+        layer_float < last_layer - _Z_LAYER_TOLERANCE
+        or elapsed_secs > _Z_LAYER_MAX_AGE_SECS
+    ):
+        last_layer = _last_z_layer = None
 
-    layer = max(1, min(layer_count, nearest))
-    if _last_z_layer is None or layer > _last_z_layer:
-        _last_z_layer = layer
+    nearest = round(layer_float)
+    if abs(layer_float - nearest) > _Z_LAYER_TOLERANCE:
+        return last_layer
+
+    highest_possible = min(byte_layer + 1, layer_count)
+    if last_layer is not None:
+        reachable = last_layer + 1 + int(elapsed_secs * _MAX_LAYERS_PER_SEC)
+        highest_possible = min(highest_possible, reachable)
+    if nearest > highest_possible:
+        return last_layer
+
+    _last_z_layer = max(1, nearest)
+    _last_z_layer_at = now
     return _last_z_layer
 
 
-def _layer_from_byte_offset(current_byte: int, end_byte_offsets: List[int]) -> int:
+def _layer_from_byte_offset(current_byte: int, end_byte_offsets: Sequence[int]) -> int:
     """Fallback layer lookup: find first layer whose end-byte covers current_byte."""
     if current_byte <= 0 or not end_byte_offsets:
         return 1
@@ -133,7 +164,6 @@ def print_status() -> Union[str, Response]:
         except transient_errors:
             # Treat repeated bad/empty serial responses as a temporary disconnect
             # so the UI can keep polling and recover without surfacing a 500.
-            reset_progress_tracking()
             print_status = PrintStatus(state=PrinterState.CLOSED)
             selected_file = ""
 
@@ -146,6 +176,9 @@ def print_status() -> Union[str, Response]:
             or print_status.state == PrinterState.CLOSED
             or not selected_file
         ):
+            # Forget the last print, or printing the same file again would
+            # start from the layer the previous run ended on.
+            reset_progress_tracking()
             progress = 0.0
             print_details = {}
         else:
@@ -161,6 +194,9 @@ def print_status() -> Union[str, Response]:
             # position runs ahead of actual exposure (firmware reads/buffers
             # layers before exposing them), so Z is preferred; byte offset is
             # only a fallback for the pre-exposure ramp where Z isn't usable.
+            byte_layer = _layer_from_byte_offset(
+                current_byte, sliced_model_file.end_byte_offset_by_layer
+            )
             z_layer: Optional[int] = None
             if print_status.state in (PrinterState.PRINTING, PrinterState.PAUSED):
                 z_layer = _layer_from_z_position(
@@ -168,14 +204,10 @@ def print_status() -> Union[str, Response]:
                     layer_height_mm,
                     layer_count,
                     print_status.total_bytes or 0,
+                    byte_layer,
                 )
 
-            if z_layer is not None:
-                current_layer = z_layer
-            else:
-                current_layer = _layer_from_byte_offset(
-                    current_byte, sliced_model_file.end_byte_offset_by_layer
-                )
+            current_layer = z_layer if z_layer is not None else byte_layer
 
             progress = 100.0 * (current_layer - 1) / layer_count
 
