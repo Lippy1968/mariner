@@ -60,6 +60,20 @@ export default function Files() {
     },
   });
 
+  const uploadMutation = useMutation({
+    mutationFn: ({ file, path }: { file: File; path: string }) =>
+      api.uploadFile(file, path),
+    onSuccess: (_data, { file, path }) => {
+      queryClient.invalidateQueries({ queryKey: ["files", path] });
+      toast.success(`${file.name} uploaded`);
+    },
+    onError: (err: Error, { file }) => {
+      toast.error(`Could not upload ${file.name}`, {
+        description: err.message,
+      });
+    },
+  });
+
   useEffect(() => {
     if (!newFolderOpen) setNewFolderName("");
   }, [newFolderOpen]);
@@ -81,12 +95,14 @@ export default function Files() {
     setDialogOpen(true);
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    await api.uploadFile(file, currentPath);
-    queryClient.invalidateQueries({ queryKey: ["files", currentPath] });
+    // Clear the input whatever the outcome. Browsers fire no change event for
+    // the file that is already selected, so a failed upload could not be
+    // retried without reloading the page.
     e.target.value = "";
+    if (!file) return;
+    uploadMutation.mutate({ file, path: currentPath });
   };
 
   const handleCreateFolder = () => {
@@ -124,10 +140,17 @@ export default function Files() {
             variant="outline"
             size="sm"
             className="gap-1.5"
+            disabled={uploadMutation.isPending}
             onClick={() => fileInputRef.current?.click()}
           >
-            <Upload className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Upload</span>
+            {uploadMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {uploadMutation.isPending ? "Uploading…" : "Upload"}
+            </span>
           </Button>
         </div>
       </div>

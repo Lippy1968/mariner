@@ -14,26 +14,54 @@ from mariner.server.app import app
 
 cache = Cache(app)
 
+StrPath = Union[str, "os.PathLike[str]"]
 
-@cache.memoize(timeout=0)
-def read_cached_sliced_model_file(filename: str) -> SlicedModelFile:
+
+def read_sliced_model_file(filename: StrPath) -> SlicedModelFile:
     assert os.path.isabs(filename)
     assert os.path.isfile(filename)
-    file_format = get_file_format(filename)
+    file_format = get_file_format(str(filename))
     return file_format.read(config.get_files_directory() / filename)
 
 
-@cache.memoize(timeout=0)
-def read_cached_preview(filename: str) -> bytes:
+def read_preview(filename: StrPath) -> bytes:
     assert os.path.isabs(filename)
     assert os.path.isfile(filename)
     bytes = io.BytesIO()
-    file_format = get_file_format(filename)
+    file_format = get_file_format(str(filename))
     preview_image: png.Image = file_format.read_preview(
         config.get_files_directory() / filename
     )
     preview_image.write(bytes)
     return bytes.getvalue()
+
+
+# These entries never expire, so the file's version is part of the key. The name
+# alone would keep serving the old model after a file is replaced by another one
+# with the same name, however it got there (web, SDCP, UVTools or scp).
+def _file_version(filename: StrPath) -> Tuple[int, int]:
+    stat = os.stat(filename)
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+@cache.memoize(timeout=0)
+def _cached_sliced_model_file(
+    filename: str, version: Tuple[int, int]
+) -> SlicedModelFile:
+    return read_sliced_model_file(filename)
+
+
+@cache.memoize(timeout=0)
+def _cached_preview(filename: str, version: Tuple[int, int]) -> bytes:
+    return read_preview(filename)
+
+
+def read_cached_sliced_model_file(filename: StrPath) -> SlicedModelFile:
+    return _cached_sliced_model_file(str(filename), _file_version(filename))
+
+
+def read_cached_preview(filename: StrPath) -> bytes:
+    return _cached_preview(str(filename), _file_version(filename))
 
 
 TReturn = TypeVar("TReturn")

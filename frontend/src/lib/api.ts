@@ -76,8 +76,13 @@ export const api = {
     );
   },
 
-  filePreviewUrl(filename: string): string {
-    return `/api/file_preview?filename=${encodeURIComponent(filename)}`;
+  /**
+   * `version` is ignored by the server. Browsers reuse an image they already
+   * loaded from the same URL, so without it a replaced file would keep showing
+   * its old preview.
+   */
+  filePreviewUrl(filename: string, version: number): string {
+    return `/api/file_preview?filename=${encodeURIComponent(filename)}&v=${version}`;
   },
 
   async uploadFile(file: File, path: string = "."): Promise<void> {
