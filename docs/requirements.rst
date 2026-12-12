@@ -34,6 +34,8 @@ with a USB connection to the printer. This requires:
 * **A USB serial connection** to the printer (typically ``/dev/ttyUSB0``)
 * **USB Gadget support** on the host (if using USB mass storage emulation)
 
-Supported architectures: ``amd64``, ``arm64``, ``armhf``.
+Supported architectures: ``amd64``, ``arm64``, ``armhf`` (ARMv7). The image does
+not run on the ARMv6 Raspberry Pi Zero W and Zero WH; install the ``.deb``
+package on those instead.
 
 See the :ref:`Docker <Docker>` section of the software setup for details.

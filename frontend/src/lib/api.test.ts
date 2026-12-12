@@ -155,8 +155,8 @@ describe("api client", () => {
   });
 
   it("generates correct file preview URL", () => {
-    expect(api.filePreviewUrl("subdir/test.ctb")).toBe(
-      "/api/file_preview?filename=subdir%2Ftest.ctb",
+    expect(api.filePreviewUrl("subdir/test.ctb", 7)).toBe(
+      "/api/file_preview?filename=subdir%2Ftest.ctb&v=7",
     );
   });
 

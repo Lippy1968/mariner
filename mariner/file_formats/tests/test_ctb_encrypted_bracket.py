@@ -44,7 +44,7 @@ class BracketEncryptedCTBTest(TestCase):
         end = start + header.signature_size
         expect(len(raw) - end).to_equal(4)
         # Seeking from the end would therefore read the wrong bytes.
-        expect(raw[start:end]).not_to_equal(raw[-HASH_LENGTH:])
+        self.assertNotEqual(raw[start:end], raw[-HASH_LENGTH:])
 
     def test_bracket_ctb_metadata_and_layer_end_offsets(self) -> None:
         ctb = CTBEncryptedFile.read(self._path())

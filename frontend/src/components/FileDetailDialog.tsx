@@ -26,13 +26,15 @@ export function FileDetailDialog({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const { data: details } = useQuery({
+  const { data: details, dataUpdatedAt } = useQuery({
     queryKey: ["fileDetails", file?.path],
     queryFn: () => api.fileDetails(file!.path),
     enabled: !!file?.can_be_printed && open,
   });
 
   if (!file) return null;
+
+  const previewUrl = api.filePreviewUrl(file.path, dataUpdatedAt);
 
   const handlePrint = async () => {
     await api.printerCommand("start_print", file.path);
@@ -62,15 +64,18 @@ export function FileDetailDialog({
           <>
             {/* Layer preview */}
             <div className="flex aspect-square w-full items-center justify-center overflow-hidden rounded-md border bg-muted">
-              <img
-                src={api.filePreviewUrl(file.path)}
-                alt="Layer preview"
-                className="h-full w-full object-contain"
-                onError={(e) => {
-                  const el = e.target as HTMLImageElement;
-                  el.style.display = "none";
-                }}
-              />
+              {details && (
+                <img
+                  key={previewUrl}
+                  src={previewUrl}
+                  alt="Layer preview"
+                  className="h-full w-full object-contain"
+                  onError={(e) => {
+                    const el = e.target as HTMLImageElement;
+                    el.style.display = "none";
+                  }}
+                />
+              )}
             </div>
 
             {/* Metadata */}

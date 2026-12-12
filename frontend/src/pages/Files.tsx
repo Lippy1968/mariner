@@ -48,7 +48,6 @@ export default function Files() {
     phase: "uploading" | "saving" | "done" | "error";
     message?: string;
   } | null>(null);
-  const uploading = upload?.phase === "uploading" || upload?.phase === "saving";
   const fileInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
@@ -67,6 +66,47 @@ export default function Files() {
     },
     onError: (err: Error) => {
       toast.error(err.message || "Could not create folder");
+    },
+  });
+
+  const uploadMutation = useMutation({
+    mutationFn: ({ file, path }: { file: File; path: string }) => {
+      const initial = { name: file.name, size: file.size };
+      setUpload({ ...initial, percent: 0, phase: "uploading" });
+      return api.uploadFile(file, path, (loaded, total, sent) => {
+        const percent = sent
+          ? 100
+          : total && total > 0
+            ? Math.min(99, Math.floor((100 * loaded) / total))
+            : null;
+        setUpload({
+          ...initial,
+          percent,
+          phase: sent ? "saving" : "uploading",
+        });
+      });
+    },
+    onSuccess: (_data, { file, path }) => {
+      setUpload({
+        name: file.name,
+        size: file.size,
+        percent: 100,
+        phase: "done",
+      });
+      queryClient.invalidateQueries({ queryKey: ["files", path] });
+      toast.success(`${file.name} uploaded`);
+    },
+    onError: (err: Error, { file }) => {
+      setUpload({
+        name: file.name,
+        size: file.size,
+        percent: null,
+        phase: "error",
+        message: err.message || "Upload failed",
+      });
+      toast.error(`Could not upload ${file.name}`, {
+        description: err.message,
+      });
     },
   });
 
@@ -91,35 +131,14 @@ export default function Files() {
     setDialogOpen(true);
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const input = e.target;
-    const file = input.files?.[0];
-    if (!file || uploading) return;
-    const initial = { name: file.name, size: file.size };
-    setUpload({ ...initial, percent: 0, phase: "uploading" });
-    try {
-      await api.uploadFile(file, currentPath, (loaded, total, sent) => {
-        const percent = sent
-          ? 100
-          : total && total > 0
-            ? Math.min(99, Math.floor((100 * loaded) / total))
-            : null;
-        setUpload({
-          ...initial,
-          percent,
-          phase: sent ? "saving" : "uploading",
-        });
-      });
-      setUpload({ ...initial, percent: 100, phase: "done" });
-      queryClient.invalidateQueries({ queryKey: ["files", currentPath] });
-      toast.success("Upload complete");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Upload failed";
-      setUpload({ ...initial, percent: null, phase: "error", message });
-      toast.error(message);
-    } finally {
-      input.value = "";
-    }
+  const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Clear the input whatever the outcome. Browsers fire no change event for
+    // the file that is already selected, so a failed upload could not be
+    // retried without reloading the page.
+    e.target.value = "";
+    if (!file || uploadMutation.isPending) return;
+    uploadMutation.mutate({ file, path: currentPath });
   };
 
   const handleCreateFolder = () => {
@@ -157,15 +176,21 @@ export default function Files() {
             variant="outline"
             size="sm"
             className="gap-1.5"
-            disabled={uploading}
+            disabled={uploadMutation.isPending}
             onClick={() => fileInputRef.current?.click()}
           >
-            {uploading ? (
+            {uploadMutation.isPending ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            <span className="hidden sm:inline">Upload</span>
+            <span className="hidden sm:inline">
+              {uploadMutation.isPending
+                ? upload?.phase === "saving"
+                  ? "Saving…"
+                  : "Uploading…"
+                : "Upload"}
+            </span>
           </Button>
         </div>
       </div>

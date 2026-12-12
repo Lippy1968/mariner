@@ -2,7 +2,10 @@ import hashlib
 import io
 import os
 import pathlib
+import shutil
 import subprocess
+import tempfile
+import unittest
 from typing import Any
 from unittest.mock import patch, ANY, Mock
 
@@ -16,6 +19,7 @@ from werkzeug.datastructures import FileStorage
 from mariner import config
 from mariner.config import _get_config
 from mariner.exceptions import UnexpectedPrinterResponse
+from mariner.file_formats.utils import get_file_format
 from mariner.printer import (
     ChiTuPrinter,
     PrinterState,
@@ -23,7 +27,42 @@ from mariner.printer import (
 )
 from mariner.server.api import reset_progress_tracking
 from mariner.server.app import app
-from mariner.server.utils import read_cached_sliced_model_file
+from mariner.server.utils import (
+    read_cached_preview,
+    read_cached_sliced_model_file,
+    read_sliced_model_file,
+)
+
+
+class ReadCacheTest(unittest.TestCase):
+    """Uses real files: the cache is keyed on what the filesystem reports."""
+
+    def setUp(self) -> None:
+        self.fixtures = (
+            pathlib.Path(__file__).parent.parent.absolute() / "file_formats" / "tests"
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = pathlib.Path(directory.name) / "model.ctb"
+
+    def test_replacing_a_file_under_the_same_name(self) -> None:
+        shutil.copy(self.fixtures / "bolts.ctb", self.path)
+        expect(read_cached_sliced_model_file(self.path).layer_count).to_equal(110)
+        old_preview = read_cached_preview(self.path)
+
+        os.remove(self.path)
+        shutil.copy(self.fixtures / "bracket.ctb", self.path)
+        expect(read_cached_sliced_model_file(self.path).layer_count).to_equal(220)
+        self.assertNotEqual(read_cached_preview(self.path), old_preview)
+
+    def test_an_unchanged_file_is_read_once(self) -> None:
+        shutil.copy(self.fixtures / "bolts.ctb", self.path)
+        with patch(
+            "mariner.server.utils.get_file_format", wraps=get_file_format
+        ) as get_file_format_mock:
+            read_cached_sliced_model_file(self.path)
+            read_cached_sliced_model_file(self.path)
+        expect(get_file_format_mock.call_count).to_equal(1)
 
 
 class MarinerServerTest(TestCase):
@@ -78,7 +117,7 @@ class MarinerServerTest(TestCase):
         # which pickle cannot serialize.
         self._read_ctb_file_patcher = patch(
             "mariner.server.api.read_cached_sliced_model_file",
-            side_effect=read_cached_sliced_model_file.__wrapped__,
+            side_effect=read_sliced_model_file,
         )
         self._read_ctb_file_patcher.start()
         reset_progress_tracking()
@@ -161,6 +200,93 @@ class MarinerServerTest(TestCase):
                 "time_left_secs": 5621,
             }
         )
+
+    def _poll_layer(
+        self,
+        z_pos_mm: float,
+        state: PrinterState = PrinterState.PRINTING,
+        current_byte: int = 256537,
+    ) -> int:
+        """Poll once and return the layer shown. foobar.ctb: 400 layers of 0.05mm."""
+        self.printer_mock.get_selected_file.return_value = "foobar.ctb"
+        self.printer_mock.get_print_status.return_value = PrintStatus(
+            state=state,
+            current_byte=current_byte,
+            total_bytes=832745,
+            z_pos_mm=z_pos_mm,
+        )
+        return self.client.get("/api/print_status").get_json()["current_layer"]
+
+    def test_print_status_follows_z(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            clock.tick(5)
+            expect(self._poll_layer(0.55)).to_equal(11)
+            # Between layers Z is not a whole number of layers: hold.
+            clock.tick(5)
+            expect(self._poll_layer(3.02)).to_equal(11)
+            clock.tick(5)
+            expect(self._poll_layer(0.65)).to_equal(13)
+
+    def test_print_status_ignores_a_lift_that_looks_like_a_layer(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            # An 8mm lift from layer 10 stops exactly where layer 170 would be.
+            clock.tick(5)
+            expect(self._poll_layer(8.50)).to_equal(10)
+            clock.tick(5)
+            expect(self._poll_layer(0.55)).to_equal(11)
+
+    def test_print_status_ignores_a_lift_on_the_first_poll(self) -> None:
+        # The file has only been read up to layer 130, so this can't be 170.
+        expect(self._poll_layer(8.50)).to_equal(130)
+        expect(self._poll_layer(0.50)).to_equal(10)
+
+    def test_print_status_recovers_from_a_layer_that_was_too_high(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            # A 3mm lift from layer 10, within what has been read already.
+            expect(self._poll_layer(3.50)).to_equal(70)
+            clock.tick(5)
+            expect(self._poll_layer(0.55)).to_equal(11)
+            clock.tick(5)
+            expect(self._poll_layer(0.60)).to_equal(12)
+
+    def test_print_status_catches_up_after_a_gap_between_polls(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            clock.tick(600)
+            expect(self._poll_layer(5.00)).to_equal(100)
+
+    def test_print_status_ignores_a_lift_past_what_was_read(self) -> None:
+        # Readings from a Mars 3: layer 1, then a lift that looks like layer 8.
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.05, current_byte=1)).to_equal(1)
+            clock.tick(10)
+            expect(self._poll_layer(0.403, current_byte=1)).to_equal(1)
+            clock.tick(5)
+            expect(self._poll_layer(0.10, current_byte=1)).to_equal(2)
+
+    def test_print_status_does_not_hold_a_layer_across_a_long_gap(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            clock.tick(300)
+            # Mid-lift, so Z can't tell: the file position says layer 130.
+            expect(self._poll_layer(9.02)).to_equal(130)
+            clock.tick(5)
+            expect(self._poll_layer(6.40)).to_equal(128)
+
+    def test_print_status_starts_over_when_the_same_file_is_reprinted(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            clock.tick(6000)
+            expect(self._poll_layer(20.00, current_byte=832745)).to_equal(400)
+            self.printer_mock.get_print_status.return_value = PrintStatus(
+                state=PrinterState.IDLE
+            )
+            self.client.get("/api/print_status")
+            clock.tick(60)
+            expect(self._poll_layer(5.02, current_byte=1)).to_equal(1)
+            expect(self._poll_layer(0.05)).to_equal(1)
 
     def test_print_status_while_idle(self) -> None:
         self.printer_mock.get_selected_file.return_value = "foobar.ctb"
