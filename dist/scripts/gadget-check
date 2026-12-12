@@ -1,0 +1,37 @@
+#!/bin/bash
+# Check/repair the FAT image only while it is offline.
+set -eu
+
+IMAGE=/piusb.bin
+MOUNT=/mnt/usb_share
+
+if mountpoint -q "$MOUNT"; then
+    echo "USB image already mounted; skipping offline filesystem check."
+    exit 0
+fi
+attached=$(losetup -j "$IMAGE")
+if [[ -n "$attached" ]] || [[ -d /sys/module/g_mass_storage ]]; then
+    echo "USB image may be in use; refusing filesystem repair." >&2
+    exit 1
+fi
+
+echo "Checking virtual USB filesystem..."
+check=0
+fsck.fat -n "$IMAGE" || check=$?
+if (( check == 0 )); then
+    echo "USB filesystem is healthy."
+    exit 0
+fi
+if (( check > 1 )); then
+    echo "Filesystem check could not run; refusing repair." >&2
+    exit 1
+fi
+echo "Attempting FAT32 repair (unrecoverable entries may be lost)..."
+result=0
+fsck.fat -a "$IMAGE" || result=$?
+if (( result > 1 )); then
+    echo "Filesystem repair failed." >&2
+    exit 1
+fi
+echo "Verifying repaired filesystem..."
+fsck.fat -n "$IMAGE"

@@ -6,6 +6,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { api } from "@/lib/api";
+import { toast } from "@/components/ui/sonner";
 import { cn } from "@/lib/utils";
 
 export function PowerMenu() {
@@ -29,8 +30,17 @@ export function PowerMenu() {
       } else {
         await api.hostReboot();
       }
-    } catch {
-      // host is shutting down, connection will drop
+      toast.success(
+        action === "shutdown" ? "Shutdown requested" : "Reboot requested",
+      );
+    } catch (error) {
+      if (error instanceof TypeError) {
+        toast.info("Connection lost; the host may be shutting down.");
+      } else {
+        toast.error(
+          error instanceof Error ? error.message : "Host power command failed",
+        );
+      }
     }
     setOpen(false);
     reset();

@@ -28,7 +28,6 @@ from mariner.server.utils import (
     retry,
 )
 
-
 logger: logging.Logger = logging.getLogger(__name__)
 
 api = Blueprint("api", __name__, url_prefix="/api")
@@ -449,15 +448,29 @@ def printer_command(command: str) -> Union[str, Response]:
         return jsonify({"success": True})
 
 
+def _host_power(command: List[str]) -> Union[str, Response]:
+    try:
+        # Do not report success until the OS has accepted the command.
+        subprocess.run(command, check=True, timeout=10, capture_output=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.exception(
+            "Host power command failed: %s; stderr=%r",
+            error,
+            getattr(error, "stderr", None),
+        )
+        return make_response(
+            jsonify({"success": False, "error": "Host power command failed"}), 503
+        )
+    return jsonify({"success": True})
+
+
 @api.route("/host/shutdown", methods=["POST"])
 def host_shutdown() -> Union[str, Response]:
     logger.warning("Host shutdown requested via API")
-    subprocess.Popen(["shutdown", "-h", "now"])
-    return jsonify({"success": True})
+    return _host_power(["shutdown", "-h", "now"])
 
 
 @api.route("/host/reboot", methods=["POST"])
 def host_reboot() -> Union[str, Response]:
     logger.warning("Host reboot requested via API")
-    subprocess.Popen(["reboot"])
-    return jsonify({"success": True})
+    return _host_power(["reboot"])

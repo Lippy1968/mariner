@@ -3,3 +3,6 @@
 scripts/mariner3d-setup-pi usr/sbin/
 scripts/gadget-start usr/lib/mariner3d/
 scripts/gadget-stop usr/lib/mariner3d/
+scripts/gadget-check usr/lib/mariner3d/
+scripts/usb-storage.conf usr/share/mariner3d/
+scripts/49-mariner-power.rules usr/share/mariner3d/

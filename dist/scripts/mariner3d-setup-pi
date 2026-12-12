@@ -14,6 +14,7 @@ set -euo pipefail
 SIZE_MB=2048
 DRY_RUN=0
 FORCE=0
+ENABLE_HOST_POWER=0
 PLATFORM=
 PI_MODEL=
 
@@ -22,12 +23,13 @@ usage() {
 mariner3d-setup-pi — configure a Raspberry Pi or Armbian board for mariner3d.
 
 Usage:
-  sudo mariner3d-setup-pi [--size MB] [--dry-run] [--force]
+  sudo mariner3d-setup-pi [--size MB] [--dry-run] [--force] [--enable-host-power]
 
 Options:
   --size MB    Size of /piusb.bin in MB (default: 2048)
   --dry-run    Print what would be done without changing anything
   --force      Skip platform detection (use at your own risk)
+  --enable-host-power  Allow web UI shutdown/reboot (trusted LAN only)
   -h, --help   Show this help
 
 Raspberry Pi — what it does (all steps idempotent):
@@ -42,8 +44,11 @@ Armbian — what it does:
   - Adds overlays=dwc2 and modules-load=dwc2 to /boot/armbianEnv.txt
   - Switches console=serial → console=display in armbianEnv.txt
   - Disables serial-getty@ttyS0 (see note below for non-ttyS0 boards)
-  - Creates /piusb.bin (FAT32), /mnt/usb_share, and an /etc/fstab entry
-  - Enables mariner-usb-gadget.service (fstab handles the mount; unit handles modprobe)
+  - Creates /piusb.bin (FAT32) and /mnt/usb_share
+  - Enables mariner-usb-gadget.service (handles offline FAT check, mount and modprobe)
+
+Both platforms: disable legacy mandatory image mounts and guard Mariner
+against starting without the gadget. Optional host-power permission via polkit.
 
 Note: USB gadget support requires OTG-capable hardware. Not all Armbian
 boards support dwc2 gadget mode. Check your board's documentation.
@@ -56,6 +61,7 @@ while [ $# -gt 0 ]; do
     --size) SIZE_MB="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --force) FORCE=1; shift ;;
+    --enable-host-power) ENABLE_HOST_POWER=1; shift ;;
     -h|--help) usage ;;
     *) echo "unknown option: $1" >&2; usage 1 ;;
   esac
@@ -152,22 +158,31 @@ ensure_mount_point() {
 }
 
 
-configure_fstab() {
-  local gid line
-  if getent group mariner >/dev/null; then
-    gid=$(getent group mariner | cut -d: -f3)
-  else
-    log "mariner group not found — install mariner3d first, then re-run"
-    return
+disable_legacy_fstab_mount() {
+  # Only migrate the exact old Mariner image/mount pair; never change root/boot.
+  if grep -qE '^[[:space:]]*/piusb\.bin[[:space:]]+/mnt/usb_share[[:space:]]' /etc/fstab; then
+    backup_once /etc/fstab
+    run "sed -i -E '/^[[:space:]]*\/piusb\.bin[[:space:]]+\/mnt\/usb_share[[:space:]]/ s/^/# Mariner gadget handles mount: /' /etc/fstab"
+    log "disabled legacy mandatory /piusb.bin mount"
   fi
-  line="/piusb.bin /mnt/usb_share vfat users,gid=$gid,umask=002 0 2"
-  if grep -qE '^[[:space:]]*/piusb\.bin[[:space:]]+/mnt/usb_share' /etc/fstab 2>/dev/null; then
-    log "fstab entry for /piusb.bin already present"
-    return
+}
+
+install_storage_guard() {
+  run "install -d /etc/systemd/system/mariner3d.service.d"
+  run "install -m 0644 /usr/share/mariner3d/usb-storage.conf /etc/systemd/system/mariner3d.service.d/usb-storage.conf"
+}
+
+configure_host_power() {
+  if [ "$ENABLE_HOST_POWER" -eq 1 ]; then
+    if ! command -v pkaction >/dev/null && [ "$DRY_RUN" -eq 0 ]; then
+      echo "Install polkitd (Debian) or polkit (RPM) before enabling host power." >&2
+      exit 1
+    fi
+    run "install -d /etc/polkit-1/rules.d"
+    backup_once /etc/polkit-1/rules.d/49-mariner-power.rules
+    run "install -m 0644 /usr/share/mariner3d/49-mariner-power.rules /etc/polkit-1/rules.d/49-mariner-power.rules"
+    log "enabled host shutdown/reboot for mariner (trusted network only)"
   fi
-  backup_once /etc/fstab
-  run "printf '%s\n' '$line' >> /etc/fstab"
-  log "added fstab entry for /piusb.bin"
 }
 
 disable_serial_getty() {
@@ -334,7 +349,6 @@ configure_armbian() {
   log "note: if your board uses a non-ttyS0 debug UART, also run:" \
       "  systemctl disable --now serial-getty@<your-tty>.service"
 
-  configure_fstab
 }
 
 # ---------------------------------------------------------------------------
@@ -344,6 +358,7 @@ configure_armbian() {
 main() {
   require_root
   detect_platform
+  configure_host_power
 
   case "$PLATFORM" in
     rpi)     configure_rpi ;;
@@ -352,6 +367,9 @@ main() {
 
   create_piusb_image
   ensure_mount_point
+  disable_legacy_fstab_mount
+  install_storage_guard
+  run "systemctl daemon-reload"
   enable_usb_gadget_unit
   log "done. reboot to apply boot-time changes."
 }

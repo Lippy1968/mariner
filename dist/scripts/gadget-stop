@@ -1,4 +1,12 @@
 #!/bin/bash
-modprobe -r g_mass_storage 2>/dev/null || true
-umount /mnt/usb_share 2>/dev/null || true
-losetup -j /piusb.bin | cut -d: -f1 | xargs -r losetup -d 2>/dev/null || true
+set -eu
+
+# Detach the printer before flushing and unmounting the shared filesystem.
+if [[ -d /sys/module/g_mass_storage ]]; then
+    modprobe -r g_mass_storage
+fi
+sync
+if mountpoint -q /mnt/usb_share; then
+    umount /mnt/usb_share
+fi
+losetup -j /piusb.bin | cut -d: -f1 | xargs -r losetup -d

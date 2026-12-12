@@ -35,6 +35,8 @@ Requires:       libxml2
 Requires:       libxslt
 Requires:       zlib
 Requires:       alejandro-md-release
+Requires:       dosfstools
+Recommends:     polkit
 
 %description
 Mariner 2 is a web interface for remotely controlling MSLA resin 3D printers
@@ -83,6 +85,13 @@ install -D -m 0755 /build/dist/scripts/gadget-start \
 install -D -m 0755 /build/dist/scripts/gadget-stop \
     %{buildroot}%{_prefix}/lib/mariner3d/gadget-stop
 
+install -D -m 0755 /build/dist/scripts/gadget-check \
+    %{buildroot}%{_prefix}/lib/mariner3d/gadget-check
+install -D -m 0644 /build/dist/scripts/usb-storage.conf \
+    %{buildroot}%{_datadir}/mariner3d/usb-storage.conf
+install -D -m 0644 /build/dist/scripts/49-mariner-power.rules \
+    %{buildroot}%{_datadir}/mariner3d/49-mariner-power.rules
+
 # Install default config
 install -D -m 0644 /build/config.toml \
     %{buildroot}%{_sysconfdir}/mariner/config.toml
@@ -121,6 +130,10 @@ usermod -aG dialout mariner 2>/dev/null || true
 %dir %{_prefix}/lib/mariner3d
 %{_prefix}/lib/mariner3d/gadget-start
 %{_prefix}/lib/mariner3d/gadget-stop
+%{_prefix}/lib/mariner3d/gadget-check
+%dir %{_datadir}/mariner3d
+%{_datadir}/mariner3d/usb-storage.conf
+%{_datadir}/mariner3d/49-mariner-power.rules
 %{_unitdir}/mariner3d.service
 %{_unitdir}/mariner-usb-gadget.service
 %dir %{_sysconfdir}/mariner

@@ -1,14 +1,16 @@
 [Unit]
 Description=Mariner USB Mass Storage Gadget
 Documentation=https://github.com/mariner3d/mariner
-DefaultDependencies=no
-After=local-fs.target
+After=local-fs.target network.target
 Before=mariner3d.service
 ConditionPathExists=/piusb.bin
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=90s
+TimeoutStopSec=30s
+ExecStartPre=/usr/lib/mariner3d/gadget-check
 ExecStart=/usr/lib/mariner3d/gadget-start
 ExecStop=/usr/lib/mariner3d/gadget-stop
 

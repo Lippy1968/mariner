@@ -80,19 +80,45 @@ export const api = {
     return `/api/file_preview?filename=${encodeURIComponent(filename)}`;
   },
 
-  async uploadFile(file: File, path: string = "."): Promise<void> {
+  async uploadFile(
+    file: File,
+    path: string = ".",
+    onProgress?: (loaded: number, total: number | null, sent: boolean) => void,
+  ): Promise<void> {
     const formData = new FormData();
     formData.append("file", file);
     const csrf = getCsrfToken();
-    const headers: Record<string, string> = {};
-    if (csrf) headers["X-CSRFToken"] = csrf;
     const q = new URLSearchParams({ path });
-    const res = await fetch(`/api/upload_file?${q.toString()}`, {
-      method: "POST",
-      headers,
-      body: formData,
+
+    return new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/upload_file?${q.toString()}`);
+      if (csrf) xhr.setRequestHeader("X-CSRFToken", csrf);
+      xhr.upload.addEventListener("progress", (event) => {
+        onProgress?.(
+          event.loaded,
+          event.lengthComputable ? event.total : null,
+          false,
+        );
+      });
+      xhr.upload.addEventListener("load", () => {
+        onProgress?.(file.size, file.size, true);
+      });
+      xhr.addEventListener("load", () => {
+        if (xhr.status >= 200 && xhr.status < 300) resolve();
+        else reject(new Error(`Upload failed: HTTP ${xhr.status}`));
+      });
+      xhr.addEventListener("error", () =>
+        reject(new Error("Upload failed: network error")),
+      );
+      xhr.addEventListener("abort", () =>
+        reject(new Error("Upload cancelled")),
+      );
+      xhr.addEventListener("timeout", () =>
+        reject(new Error("Upload timed out")),
+      );
+      xhr.send(formData);
     });
-    if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
   },
 
   async deleteFile(filename: string): Promise<void> {

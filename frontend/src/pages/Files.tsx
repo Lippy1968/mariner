@@ -3,10 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   formatTime,
+  formatFileSize,
   type FileEntry,
   type DirectoryEntry,
 } from "@/lib/api";
 import { FileDetailDialog } from "@/components/FileDetailDialog";
+import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -39,6 +41,14 @@ export default function Files() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [upload, setUpload] = useState<{
+    name: string;
+    size: number;
+    percent: number | null;
+    phase: "uploading" | "saving" | "done" | "error";
+    message?: string;
+  } | null>(null);
+  const uploading = upload?.phase === "uploading" || upload?.phase === "saving";
   const fileInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
@@ -82,11 +92,34 @@ export default function Files() {
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await api.uploadFile(file, currentPath);
-    queryClient.invalidateQueries({ queryKey: ["files", currentPath] });
-    e.target.value = "";
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file || uploading) return;
+    const initial = { name: file.name, size: file.size };
+    setUpload({ ...initial, percent: 0, phase: "uploading" });
+    try {
+      await api.uploadFile(file, currentPath, (loaded, total, sent) => {
+        const percent = sent
+          ? 100
+          : total && total > 0
+            ? Math.min(99, Math.floor((100 * loaded) / total))
+            : null;
+        setUpload({
+          ...initial,
+          percent,
+          phase: sent ? "saving" : "uploading",
+        });
+      });
+      setUpload({ ...initial, percent: 100, phase: "done" });
+      queryClient.invalidateQueries({ queryKey: ["files", currentPath] });
+      toast.success("Upload complete");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Upload failed";
+      setUpload({ ...initial, percent: null, phase: "error", message });
+      toast.error(message);
+    } finally {
+      input.value = "";
+    }
   };
 
   const handleCreateFolder = () => {
@@ -124,14 +157,53 @@ export default function Files() {
             variant="outline"
             size="sm"
             className="gap-1.5"
+            disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
           >
-            <Upload className="h-3.5 w-3.5" />
+            {uploading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
             <span className="hidden sm:inline">Upload</span>
           </Button>
         </div>
       </div>
 
+      {upload && (
+        <section
+          className="mb-4 rounded-lg border bg-card p-4"
+          aria-live="polite"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <span className="min-w-0 truncate font-medium" title={upload.name}>
+              {upload.name}
+            </span>
+            <span className="shrink-0 text-sm tabular-nums text-muted-foreground">
+              {upload.percent !== null
+                ? `${upload.percent}%`
+                : formatFileSize(upload.size)}
+            </span>
+          </div>
+          {upload.phase !== "error" && upload.percent !== null && (
+            <Progress
+              className="my-3 h-2"
+              value={upload.percent}
+              aria-label="File transfer progress"
+            />
+          )}
+          <p
+            className={`mt-2 text-sm ${upload.phase === "error" ? "text-destructive" : "text-muted-foreground"}`}
+          >
+            {upload.phase === "uploading" &&
+              `Uploading ${formatFileSize(upload.size)}…`}
+            {upload.phase === "saving" &&
+              "Transfer complete — waiting for the Pi to save the file…"}
+            {upload.phase === "done" && "Upload complete — file saved."}
+            {upload.phase === "error" && upload.message}
+          </p>
+        </section>
+      )}
       <div className="rounded-lg border bg-card">
         {isLoading ? (
           <div className="flex items-center justify-center py-16">

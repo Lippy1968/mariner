@@ -2,6 +2,7 @@ import hashlib
 import io
 import os
 import pathlib
+import subprocess
 from typing import Any
 from unittest.mock import patch, ANY, Mock
 
@@ -85,6 +86,21 @@ class MarinerServerTest(TestCase):
     def tearDown(self) -> None:
         self.printer_patcher.stop()
         reset_progress_tracking()
+
+    @patch("mariner.server.api.subprocess.run")
+    def test_host_shutdown(self, run: Mock) -> None:
+        response = self.client.post("/api/host/shutdown")
+        self.assertEqual(response.status_code, 200)
+        run.assert_called_once_with(
+            ["shutdown", "-h", "now"], check=True, timeout=10, capture_output=True
+        )
+
+    @patch("mariner.server.api.subprocess.run")
+    def test_host_reboot_permission_error(self, run: Mock) -> None:
+        run.side_effect = subprocess.CalledProcessError(1, ["reboot"])
+        response = self.client.post("/api/host/reboot")
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.get_json()["success"])
 
     def test_print_status_while_printing(self) -> None:
         self.printer_mock.get_selected_file.return_value = "foobar.ctb"

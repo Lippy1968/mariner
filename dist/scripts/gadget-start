@@ -1,12 +1,41 @@
 #!/bin/bash
-set -e
+set -eu
+IMAGE=/piusb.bin
+MOUNT=/mnt/usb_share
+LOOP=""
+mounted_here=0
 
-if ! mountpoint -q /mnt/usb_share; then
-    losetup -fP /piusb.bin
-    LOOP=$(losetup -j /piusb.bin | cut -d: -f1)
+cleanup() {
+    local result=$?
+    if (( result != 0 )); then
+        if (( mounted_here )); then
+            umount "$MOUNT" || return "$result"
+        fi
+        if [[ -n "$LOOP" ]]; then
+            losetup -d "$LOOP" || true
+        fi
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT
+
+if ! mountpoint -q "$MOUNT"; then
+    LOOP=$(losetup --find --show "$IMAGE")
     mount -t vfat \
-        -o rw,uid=$(id -u mariner),gid=$(id -g mariner),fmask=0002,dmask=0002 \
-        "$LOOP" /mnt/usb_share
+        -o rw,uid="$(id -u mariner)",gid="$(id -g mariner)",fmask=0002,dmask=0002 \
+        "$LOOP" "$MOUNT"
+    mounted_here=1
 fi
 
-modprobe g_mass_storage file=/piusb.bin stall=0 ro=1
+# Do not expose an unrelated filesystem accidentally mounted at this location.
+source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT")
+if ! losetup -j "$IMAGE" | cut -d: -f1 | grep -Fxq "$source"; then
+    echo "Unexpected filesystem mounted at $MOUNT: $source" >&2
+    exit 1
+fi
+if ! findmnt -n -o OPTIONS --mountpoint "$MOUNT" | grep -Eq '(^|,)rw(,|$)'; then
+    echo "Virtual USB filesystem is not writable." >&2
+    exit 1
+fi
+
+modprobe g_mass_storage file="$IMAGE" stall=0 ro=1

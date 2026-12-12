@@ -143,8 +143,10 @@ On Raspberry Pi OS it auto-detects your Pi model (using ``dr_mode=peripheral``
 where needed) and the boot partition location (``/boot`` vs ``/boot/firmware``
 on Bookworm and newer).
 
-On Armbian it configures ``/boot/armbianEnv.txt`` instead and adds an
-``/etc/fstab`` entry for the USB container file.
+On Armbian it configures ``/boot/armbianEnv.txt`` instead. On both platforms
+the USB gadget service owns the image mount. The setup helper disables the
+exact legacy ``/piusb.bin /mnt/usb_share`` fstab entry, if present, so an
+unavailable USB image does not become a mandatory OS boot mount.
 
 Useful flags:
 
@@ -152,6 +154,7 @@ Useful flags:
 
    $ sudo mariner3d-setup-pi --size 4096   # 4 GB container instead of 2 GB
    $ sudo mariner3d-setup-pi --dry-run     # show changes without applying
+   $ sudo mariner3d-setup-pi --enable-host-power  # optional shutdown/reboot permission
    $ sudo mariner3d-setup-pi --help
 
 Once it finishes, reboot and skip ahead to :doc:`wrapping-up`. The remaining
@@ -163,6 +166,36 @@ run them yourself.
    handles loading ``g_mass_storage`` at boot. If you previously followed the
    manual instructions and used ``/etc/rc.local``, you can remove the
    ``modprobe g_mass_storage`` line from it — the unit handles that now.
+
+Reliable uploads and recovery
+-----------------------------
+
+The packaged Mariner service uses ``/var/lib/mariner-upload`` for temporary
+upload files rather than RAM-backed ``/tmp``. The file manager reports transfer
+progress, waits for the server to save the file, and reports failures.
+
+On gadget-configured systems, the setup helper adds a mount guard to the
+Mariner service. The USB gadget checks the offline FAT32 image before mounting
+it, automatically repairs recoverable corruption, then verifies the result.
+The startup is time-limited; if recovery fails, Mariner will not start with
+an unmounted share. This does not protect the operating system's root
+filesystem from sudden power loss. Keep external copies of CTB files:
+automatic FAT repair can discard damaged filesystem entries.
+
+Check the current boot log with:
+
+.. code-block:: shell-session
+
+   $ sudo journalctl -b -u mariner-usb-gadget --no-pager
+   $ findmnt /mnt/usb_share
+
+Use a clean shutdown before removing power. To enable the web power menu,
+install polkitd (Debian) or polkit (RPM) and run the setup helper with
+``--enable-host-power``. This grants only shutdown/reboot permissions to the
+Mariner service account; it does not grant root privileges. Enable the rule
+only on a trusted local network, since the web interface is not an
+authentication boundary. Remove
+``/etc/polkit-1/rules.d/49-mariner-power.rules`` to revoke it.
 
 USB Gadget Setup
 ----------------

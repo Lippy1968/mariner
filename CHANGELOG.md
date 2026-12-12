@@ -1,3 +1,12 @@
+## [Saturn S reliability fork — unreleased]
+
+- Report real upload transfer progress, server saving, completion and errors.
+- Use SD-backed temporary storage for packaged Mariner services.
+- Check and repair offline FAT32 images before gadget startup.
+- Bound gadget startup/shutdown and guard against unmounted USB storage.
+- Add opt-in, narrowly scoped PolicyKit host-power permission.
+- Report rejected host power requests instead of silently claiming success.
+
 ## [unreleased]
 
 ### 🚀 Features

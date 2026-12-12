@@ -173,19 +173,81 @@ describe("api client", () => {
     );
   });
 
-  it("uploads a file with path query", async () => {
-    vi.spyOn(global, "fetch").mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ success: true }),
-    } as Response);
-
-    const file = new File(["x"], "test.ctb", {
-      type: "application/octet-stream",
+  it("uploads with progress, preserves CSRF, and waits for the server", async () => {
+    const meta = document.createElement("meta");
+    meta.name = "csrf-token";
+    meta.content = "test-csrf-token";
+    document.head.appendChild(meta);
+    const xhr = new XMLHttpRequest();
+    const open = vi.spyOn(xhr, "open");
+    const header = vi
+      .spyOn(xhr, "setRequestHeader")
+      .mockImplementation(() => {});
+    const send = vi.spyOn(xhr, "send").mockImplementation(() => {});
+    vi.spyOn(globalThis, "XMLHttpRequest").mockImplementation(function () {
+      return xhr;
     });
-    await api.uploadFile(file, "foo/bar");
-    expect(fetch).toHaveBeenCalledWith(
-      "/api/upload_file?path=foo%2Fbar",
-      expect.objectContaining({ method: "POST", body: expect.any(FormData) }),
-    );
+    try {
+      const progress = vi.fn();
+      const completed = vi.fn();
+      const file = new File(["abcd"], "test.ctb");
+      const promise = api.uploadFile(file, "foo/bar", progress).then(completed);
+      expect(open).toHaveBeenCalledWith(
+        "POST",
+        "/api/upload_file?path=foo%2Fbar",
+      );
+      expect(header).toHaveBeenCalledWith("X-CSRFToken", "test-csrf-token");
+      expect(send).toHaveBeenCalledWith(expect.any(FormData));
+      xhr.upload.dispatchEvent(
+        new ProgressEvent("progress", {
+          loaded: 2,
+          total: 4,
+          lengthComputable: true,
+        }),
+      );
+      expect(progress).toHaveBeenCalledWith(2, 4, false);
+      xhr.upload.dispatchEvent(new ProgressEvent("load"));
+      expect(progress).toHaveBeenCalledWith(4, 4, true);
+      await Promise.resolve();
+      expect(completed).not.toHaveBeenCalled();
+      Object.defineProperty(xhr, "status", { value: 200 });
+      xhr.dispatchEvent(new ProgressEvent("load"));
+      await promise;
+      expect(completed).toHaveBeenCalledOnce();
+    } finally {
+      vi.restoreAllMocks();
+      meta.remove();
+    }
+  });
+
+  it("reports an HTTP error rather than a successful upload", async () => {
+    const xhr = new XMLHttpRequest();
+    vi.spyOn(xhr, "send").mockImplementation(() => {});
+    vi.spyOn(globalThis, "XMLHttpRequest").mockImplementation(function () {
+      return xhr;
+    });
+    try {
+      const result = api.uploadFile(new File(["x"], "test.ctb"));
+      Object.defineProperty(xhr, "status", { value: 500 });
+      xhr.dispatchEvent(new ProgressEvent("load"));
+      await expect(result).rejects.toThrow("HTTP 500");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("reports a network error", async () => {
+    const xhr = new XMLHttpRequest();
+    vi.spyOn(xhr, "send").mockImplementation(() => {});
+    vi.spyOn(globalThis, "XMLHttpRequest").mockImplementation(function () {
+      return xhr;
+    });
+    try {
+      const result = api.uploadFile(new File(["x"], "test.ctb"));
+      xhr.dispatchEvent(new ProgressEvent("error"));
+      await expect(result).rejects.toThrow("network error");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
