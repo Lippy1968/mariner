@@ -22,18 +22,12 @@ jobs:
           - codename: bookworm
             arch: arm64
             docker_platform: linux/arm64
-          - codename: bookworm
-            arch: armhf
-            docker_platform: linux/arm/v7
           - codename: trixie
             arch: amd64
             docker_platform: linux/amd64
           - codename: trixie
             arch: arm64
             docker_platform: linux/arm64
-          - codename: trixie
-            arch: armhf
-            docker_platform: linux/arm/v7
 
     steps:
       - name: Checkout
@@ -114,6 +108,90 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deb-${{ matrix.codename }}-${{ matrix.arch }}
+          path: output/*.deb
+
+  # armhf is built separately, on Raspbian, because Debian's armhf does not run
+  # on the Pi Zero W. See .github/raspbian/Dockerfile.
+  build-deb-armhf:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        codename: [bookworm, trixie]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Extract version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      # None of this depends on the architecture, so it runs natively. Node.js
+      # and Poetry would be slow to emulate, if they run on ARMv6 at all.
+      - name: Build frontend and Python sdist
+        run: |
+          docker run --rm -v "$PWD":/src -w /src \
+            debian:${{ matrix.codename }} bash -c '
+              set -e
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates curl git nodejs npm python3 python3-venv
+
+              curl -sSL https://install.python-poetry.org | python3 -
+              export PATH="/root/.local/bin:$PATH"
+
+              VERSION='"${{ steps.version.outputs.version }}"'
+              CODENAME='"${{ matrix.codename }}"'
+              poetry version "$VERSION"
+              sed -i "1s/([^)]*)/(${VERSION}-1+${CODENAME})/" dist/debian/changelog
+
+              cd frontend && npm install && npm run build && cd ..
+              poetry build
+
+              # Pin runtime dependencies to poetry.lock (see the build-deb job).
+              poetry self add poetry-plugin-export
+              poetry export --only main --without-hashes \
+                --format requirements.txt --output dist/requirements.txt
+            '
+
+      - name: Build Raspbian image
+        run: |
+          docker build --platform linux/arm/v6 \
+            --build-arg CODENAME=${{ matrix.codename }} \
+            -t raspbian-build .github/raspbian
+
+      - name: Build .deb package
+        run: |
+          docker run --rm --platform linux/arm/v6 \
+            -v "$PWD":/src -w /src raspbian-build bash -c '
+              set -e
+              export DEB_BUILD_OPTIONS=noautodbgsym
+              cd dist && dpkg-buildpackage -us -uc -b && cd ..
+
+              mkdir -p output
+              cp mariner3d_*_armhf.deb output/
+              sh .github/raspbian/check-armv6 output/mariner3d_*_armhf.deb
+
+              # Load the packaged app on the emulated Pi Zero W. Not from /src,
+              # or Python would import the checkout instead of the package.
+              # Only /opt is copied: unpacking onto / would replace the /lib
+              # symlink with a directory.
+              dpkg-deb -x output/mariner3d_*_armhf.deb /tmp/package
+              cp -a /tmp/package/opt/. /opt/
+              cd / && /opt/venvs/mariner3d/bin/python -c \
+                "import mariner.server, lxml.etree, Crypto.Cipher.AES"
+            '
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.codename }}-armhf
           path: output/*.deb
 
   build-rpm:
@@ -251,7 +329,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    needs: [build-deb, build-rpm, build-container]
+    needs: [build-deb, build-deb-armhf, build-rpm, build-container]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

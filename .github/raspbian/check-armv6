@@ -1,0 +1,31 @@
+#!/bin/sh
+# Fails if a .deb contains code that needs more than an ARMv6 CPU.
+# Usage: check-armv6 PACKAGE.deb
+set -eu
+
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+dpkg-deb -x "$1" "$root"
+
+checked=0
+bad=0
+for file in $(find "$root" -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \)); do
+  arch=$(readelf -A "$file" 2>/dev/null | sed -n 's/^ *Tag_CPU_arch: //p')
+  [ -n "$arch" ] || continue
+  checked=$((checked + 1))
+  case "$arch" in
+    v4* | v5* | v6 | v6KZ | v6K) ;;
+    *)
+      echo "ERROR: ${file#"$root"} is built for ARM$arch" >&2
+      bad=$((bad + 1))
+      ;;
+  esac
+done
+
+# Finding nothing to check would mean this script is broken, not that all is well.
+if [ "$checked" -eq 0 ]; then
+  echo "ERROR: no ARM binaries found in $1" >&2
+  exit 1
+fi
+echo "$checked ARM binaries checked, $bad not ARMv6"
+[ "$bad" -eq 0 ]
