@@ -18,9 +18,9 @@ function renderFiles() {
 }
 
 /** Picks a file, and returns a spy that sees the input being cleared. */
-function pickFile(input: HTMLInputElement, file: File) {
+function pickFile(input: HTMLInputElement, ...files: File[]) {
   const setValue = vi.fn();
-  Object.defineProperty(input, "files", { value: [file], configurable: true });
+  Object.defineProperty(input, "files", { value: files, configurable: true });
   Object.defineProperty(input, "value", {
     get: () => "",
     set: setValue,
@@ -51,6 +51,14 @@ describe("Files upload", () => {
     await waitFor(() => expect(api.listFiles).toHaveBeenCalledTimes(2));
     expect(upload).toHaveBeenCalledWith(file, ".");
     expect(cleared).toHaveBeenCalledWith("");
+  });
+
+  it("does nothing when the file picker is cancelled", () => {
+    const upload = vi.spyOn(api, "uploadFile").mockResolvedValue();
+
+    pickFile(renderFiles());
+
+    expect(upload).not.toHaveBeenCalled();
   });
 
   it("reports a failed upload and lets the same file be picked again", async () => {
