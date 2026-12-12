@@ -1,322 +1,122 @@
 ---
-name: "Build & Release"
+name: Build Mariner Debian package
 
+# Fork-safe manual build. No external package repository or registry credentials.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      codename:
+        description: Debian / Raspberry Pi OS version
+        type: choice
+        required: true
+        default: trixie
+        options:
+          - trixie
+          - bookworm
+      architecture:
+        description: Architecture (check dpkg --print-architecture on the Pi)
+        type: choice
+        required: true
+        default: arm64
+        options:
+          - arm64
+          - armhf
+          - amd64
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   build-deb:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - codename: bookworm
-            arch: amd64
-            docker_platform: linux/amd64
-          - codename: bookworm
-            arch: arm64
-            docker_platform: linux/arm64
-          - codename: bookworm
-            arch: armhf
-            docker_platform: linux/arm/v7
-          - codename: trixie
-            arch: amd64
-            docker_platform: linux/amd64
-          - codename: trixie
-            arch: arm64
-            docker_platform: linux/arm64
-          - codename: trixie
-            arch: armhf
-            docker_platform: linux/arm/v7
-
+    timeout-minutes: 90
+    env:
+      CODENAME: ${{ inputs.codename }}
+      EXPECT_ARCH: ${{ inputs.architecture }}
+      VERSION: "1.0.1"
     steps:
-      - name: Checkout
+      - name: Checkout selected branch
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Build .deb package
+      - name: Build Debian package
+        shell: bash
         run: |
-          docker run --rm --platform ${{ matrix.docker_platform }} \
-            -v "$PWD":/src -w /src \
-            debian:${{ matrix.codename }} bash -c '
-              set -e
-              export DEBIAN_FRONTEND=noninteractive
+          set -euo pipefail
+          case "$CODENAME" in
+            trixie|bookworm) ;;
+            *) exit 1 ;;
+          esac
+          case "$EXPECT_ARCH" in
+            arm64) platform=linux/arm64 ;;
+            armhf) platform=linux/arm/v7 ;;
+            amd64) platform=linux/amd64 ;;
+            *) exit 1 ;;
+          esac
 
+          docker run --rm --platform "$platform" \
+            -v "$PWD":/src -w /src \
+            -e CODENAME -e EXPECT_ARCH -e VERSION -e GITHUB_RUN_NUMBER \
+            "debian:$CODENAME" bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
               apt-get update
               apt-get install -y --no-install-recommends \
-                build-essential curl debhelper dh-virtualenv dpkg-dev \
-                git libffi-dev libssl-dev libxml2-dev libxslt-dev \
+                build-essential ca-certificates curl debhelper dh-virtualenv dpkg-dev \
+                git libffi-dev libssl-dev libxml2-dev libxslt1-dev \
                 nodejs npm pkg-config python3 python3-dev python3-pip \
                 python3-venv python3-virtualenv zlib1g-dev
 
-              # Install Poetry
-              curl -sSL https://install.python-poetry.org | python3 -
+              git config --global --add safe.directory /src
+
+              # Reuse the upstream Poetry + dh-virtualenv build sequence.
+              curl -fsSL https://install.python-poetry.org | python3 -
               export PATH="/root/.local/bin:$PATH"
-
-              # Update version from git tag
-              VERSION='"${{ steps.version.outputs.version }}"'
-              CODENAME='"${{ matrix.codename }}"'
               poetry version "$VERSION"
-              # Distinct Debian revisions per codename so reprepro pool paths do not
-              # collide (bookworm vs trixie produce different .deb contents).
-              sed -i "1s/([^)]*)/(${VERSION}-1+${CODENAME})/" dist/debian/changelog
 
-              # Build frontend
-              cd frontend && npm install && npm run build && cd ..
+              # Revision 2 supersedes the original 1.0.1-1 package.
+              # Each manual Actions run receives its own increasing revision.
+              DEB_VERSION="${VERSION}-2+${CODENAME}.saturn.${GITHUB_RUN_NUMBER}"
+              sed -i "1s/([^)]*)/(${DEB_VERSION})/" dist/debian/changelog
 
-              # Build Python sdist (used by dh-virtualenv)
+              # Standalone .deb downloads do not require the upstream APT keyring.
+              sed -i "s/, alejandro-md-keyring//" dist/debian/control
+
+              (cd frontend && npm install && npm run build)
               poetry build
-
-              # Pin runtime dependencies to poetry.lock. dh-virtualenv resolves
-              # with pip and ignores the lock, so without this the packaged venv
-              # drifts from the tested set on any new upstream release.
               poetry self add poetry-plugin-export
               poetry export --only main --without-hashes \
                 --format requirements.txt --output dist/requirements.txt
 
-              # Build .deb (dpkg-buildpackage runs from dist/ where debian/ lives,
-              # and produces .deb files one directory up in /src)
+              bash dist/tests/test-gadget-check.sh
               export DEB_BUILD_OPTIONS=noautodbgsym
-              cd dist && dpkg-buildpackage -us -uc -b && cd ..
+              (cd dist && dpkg-buildpackage -us -uc -b)
 
-              # Collect output
-              mkdir -p output
-              cp /src/*.deb output/ 2>/dev/null || cp /*.deb output/ 2>/dev/null
-              test -n "$(ls output/*.deb 2>/dev/null)" || { echo "ERROR: No .deb files produced"; exit 1; }
-              # Fail fast if .deb architecture does not match the build (avoids wrong APT metadata)
-              EXPECT_ARCH=${{ matrix.arch }}
-              for f in output/*.deb; do
-                DEB_ARCH=$(dpkg-deb -f "$f" Architecture)
-                if [ "$DEB_ARCH" != "$EXPECT_ARCH" ]; then
-                  echo "ERROR: $f has Architecture=$DEB_ARCH, expected $EXPECT_ARCH"
-                  exit 1
-                fi
+              mkdir -p /src/output
+              shopt -s nullglob
+              packages=(/src/mariner3d_*.deb)
+              if [ "${#packages[@]}" -ne 1 ]; then
+                echo "Expected exactly one Mariner .deb, found ${#packages[@]}" >&2
+                exit 1
+              fi
+              for f in "${packages[@]}"; do
+                test "$(dpkg-deb -f "$f" Architecture)" = "$EXPECT_ARCH"
+                test "$(dpkg-deb -f "$f" Version)" = "$DEB_VERSION"
+                dpkg-deb -f "$f" Package Version Architecture Depends
+                cp "$f" /src/output/
               done
-              echo "Depends/Pre-Depends (sanity check):"
-              dpkg-deb -f output/mariner3d_*.deb Pre-Depends Depends || true
+              cd /src/output
+              sha256sum ./*.deb > SHA256SUMS
             '
 
-      - name: Upload .deb artifact
+      - name: Upload package for download
         uses: actions/upload-artifact@v4
         with:
-          name: deb-${{ matrix.codename }}-${{ matrix.arch }}
-          path: output/*.deb
-
-  build-rpm:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - arch: x86_64
-            docker_platform: linux/amd64
-          - arch: aarch64
-            docker_platform: linux/arm64
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Build .rpm package
-        run: |
-          docker run --rm --platform ${{ matrix.docker_platform }} \
-            -v "$PWD":/build -w /build \
-            rockylinux:9 bash -c '
-              set -e
-              VERSION='"${{ steps.version.outputs.version }}"'
-
-              # EL9, like every other rpm on packages.alejandro.md. Two
-              # repositories need switching on first: libxslt-devel is in
-              # CRB, and the default nodejs (16) is too old for Vite 5.
-              dnf install -y dnf-plugins-core
-              dnf config-manager --set-enabled crb
-              dnf module enable -y nodejs:22
-              dnf install -y \
-                gcc make python3.12 python3.12-devel python3.12-pip \
-                python3.12-setuptools libffi-devel openssl-devel \
-                libxml2-devel libxslt-devel zlib-devel rpm-build \
-                systemd-rpm-macros nodejs npm git
-
-              # Poetry on the interpreter the package is built for.
-              curl -sSL https://install.python-poetry.org | python3.12 -
-              export PATH="/root/.local/bin:$PATH"
-
-              # Update version and build sdist
-              poetry version "$VERSION"
-              poetry build
-
-              # Pin runtime dependencies to poetry.lock (see the .deb job).
-              poetry self add poetry-plugin-export
-              poetry export --only main --without-hashes \
-                --format requirements.txt --output dist/requirements.txt
-
-              # Build frontend
-              cd frontend && npm install && npm run build && cd ..
-
-              # Create rpmbuild structure
-              mkdir -p /root/rpmbuild/{SOURCES,SPECS}
-              cp dist/mariner-${VERSION}.tar.gz /root/rpmbuild/SOURCES/
-              cp dist/rpm/mariner3d.spec /root/rpmbuild/SPECS/
-
-              # Build RPM
-              rpmbuild -bb \
-                --define "_version ${VERSION}" \
-                /root/rpmbuild/SPECS/mariner3d.spec
-
-              mkdir -p /build/output
-              cp /root/rpmbuild/RPMS/*/*.rpm /build/output/
-            '
-
-      - name: Upload .rpm artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rpm-${{ matrix.arch }}
-          path: output/*.rpm
-
-  build-container:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Generate Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            amd989/mariner3d
-            ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push multi-platform image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  release:
-    needs: [build-deb, build-rpm, build-container]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: "{deb-*,rpm-*}"
-          path: packages-raw
-          merge-multiple: false
-
-      - name: Flatten packages for release (unique .deb names per codename)
-        run: |
-          set -e
-          mkdir -p packages
-          shopt -s nullglob
-          rpms=(packages-raw/rpm-*/*.rpm)
-          debs=(packages-raw/deb-*/*.deb)
-          if [ "${#debs[@]}" -eq 0 ]; then
-            echo "ERROR: no .deb under packages-raw/deb-*" >&2
-            ls -laR packages-raw || true
-            exit 1
-          fi
-          for rpm in "${rpms[@]}"; do
-            [ -f "$rpm" ] && cp "$rpm" packages/
-          done
-          for deb in "${debs[@]}"; do
-            artifact_dir=$(basename "$(dirname "$deb")")
-            cp "$deb" "packages/${artifact_dir}_$(basename "$deb")"
-          done
-          ls -la packages
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            packages/*.deb
-            packages/*.rpm
-          generate_release_notes: true
-
-  # Packages are published centrally by amd989/packages, which serves
-  # packages.alejandro.md. This repository builds, attaches the artifacts to
-  # its own GitHub Release, and asks the publisher to pick that release up.
-  # The signing key and the storage credentials live only over there.
-  publish:
-    needs: [release]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Publish to packages.alejandro.md
-        env:
-          GH_TOKEN: ${{ secrets.PACKAGES_DISPATCH_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::PACKAGES_DISPATCH_TOKEN is not set. The release exists, but packages.alejandro.md was not asked to publish it. Set the secret, then run the publish workflow in amd989/packages by hand for $REPO $TAG."
-            exit 1
-          fi
-          # -f rather than -F: -F converts values that look like numbers or
-          # booleans, and the publisher expects the tag as a string.
-          gh api repos/amd989/packages/dispatches \
-            -f event_type=publish \
-            -f "client_payload[repo]=$REPO" \
-            -f "client_payload[tag]=$TAG"
-          {
-            echo "### Asked packages.alejandro.md to publish \`$REPO\` \`$TAG\`"
-            echo
-            echo "Follow it at https://github.com/amd989/packages/actions/workflows/publish.yaml"
-          } >> "$GITHUB_STEP_SUMMARY"
+          name: mariner-saturn-${{ inputs.codename }}-${{ inputs.architecture }}
+          path: |
+            output/*.deb
+            output/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
