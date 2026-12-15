@@ -25,7 +25,7 @@ from mariner.printer import (
     PrinterState,
     PrintStatus,
 )
-from mariner.server.api import reset_progress_tracking
+from mariner.server.api import _estimate_print_layer, reset_progress_tracking
 from mariner.server.app import app
 from mariner.server.utils import (
     read_cached_preview,
@@ -250,6 +250,70 @@ class MarinerServerTest(TestCase):
             expect(self._poll_layer(0.55)).to_equal(11)
             clock.tick(5)
             expect(self._poll_layer(0.60)).to_equal(12)
+
+    def test_pause_and_resume_hold_layer_until_plate_returns(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(0.50)).to_equal(10)
+            clock.tick(5)
+            expect(self._poll_layer(5.50, PrinterState.PAUSED)).to_equal(10)
+            clock.tick(600)
+            expect(self._poll_layer(5.50, PrinterState.PAUSED)).to_equal(10)
+            clock.tick(600)
+            # No pause duration may be counted as printing time.
+            expect(self._poll_layer(5.50)).to_equal(10)
+            clock.tick(5)
+            expect(self._poll_layer(3.55)).to_equal(10)
+            clock.tick(5)
+            expect(self._poll_layer(0.55)).to_equal(11)
+            clock.tick(5)
+            expect(self._poll_layer(0.60)).to_equal(12)
+
+    def test_saturn_parked_position_cannot_become_layer_1260(self) -> None:
+        # A synthetic 2000-layer model, 0.05mm per layer.
+        # Firmware byte read-ahead could allow a 63mm park to look like 1260.
+        def poll(z: float, state: PrinterState) -> int:
+            return _estimate_print_layer(
+                PrintStatus(state=state, total_bytes=1000000, z_pos_mm=z),
+                "test.ctb",
+                0.05,
+                2000,
+                1500,
+            )[0]
+
+        with freeze_time("2026-01-01") as clock:
+            expect(poll(0.50, PrinterState.PRINTING)).to_equal(10)
+            clock.tick(5)
+            expect(poll(63.0, PrinterState.PAUSED)).to_equal(10)
+            clock.tick(600)
+            expect(poll(63.0, PrinterState.PRINTING)).to_equal(10)
+            clock.tick(45)
+            expect(poll(63.0, PrinterState.PRINTING)).to_equal(10)
+            clock.tick(5)
+            expect(poll(0.55, PrinterState.PRINTING)).to_equal(11)
+
+    def test_pause_without_previous_z_uses_byte_estimate(self) -> None:
+        # Attaching to an already paused print cannot yield actual exposure Z.
+        expect(self._poll_layer(5.50, PrinterState.PAUSED)).to_equal(130)
+        expect(self._poll_layer(8.50, PrinterState.PAUSED)).to_equal(130)
+
+    def test_resume_can_correct_pre_pause_layer_overestimate(self) -> None:
+        with freeze_time("2026-01-01") as clock:
+            expect(self._poll_layer(3.50)).to_equal(70)
+            clock.tick(5)
+            expect(self._poll_layer(15.0, PrinterState.PAUSED)).to_equal(70)
+            clock.tick(600)
+            expect(self._poll_layer(15.0)).to_equal(70)
+            clock.tick(5)
+            expect(self._poll_layer(0.55)).to_equal(11)
+
+    def test_resume_guard_is_reset_when_print_is_cancelled(self) -> None:
+        expect(self._poll_layer(0.50)).to_equal(10)
+        expect(self._poll_layer(5.50, PrinterState.PAUSED)).to_equal(10)
+        self.printer_mock.get_print_status.return_value = PrintStatus(
+            state=PrinterState.IDLE
+        )
+        self.client.get("/api/print_status")
+        expect(self._poll_layer(0.05)).to_equal(1)
 
     def test_print_status_catches_up_after_a_gap_between_polls(self) -> None:
         with freeze_time("2026-01-01") as clock:

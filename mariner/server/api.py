@@ -38,7 +38,10 @@ api = Blueprint("api", __name__, url_prefix="/api")
 # hold the last known value.
 _last_z_layer: Optional[int] = None
 _last_z_layer_at: float = 0.0
-_last_z_total_bytes: Optional[int] = None
+_tracked_job: Optional[Tuple[str, int]] = None
+_last_displayed_layer: Optional[int] = None
+_paused_layer: Optional[int] = None
+_resume_started_at: Optional[float] = None
 
 # How close Z must be to a whole number of layers, as a fraction of a layer.
 _Z_LAYER_TOLERANCE = 0.1
@@ -52,17 +55,20 @@ _Z_LAYER_MAX_AGE_SECS = 30.0
 
 def reset_progress_tracking() -> None:
     """Clear progress tracking state (e.g. when no print is running)."""
-    global _last_z_layer, _last_z_layer_at, _last_z_total_bytes
+    global _last_z_layer, _last_z_layer_at, _tracked_job
+    global _last_displayed_layer, _paused_layer, _resume_started_at
     _last_z_layer = None
     _last_z_layer_at = 0.0
-    _last_z_total_bytes = None
+    _tracked_job = None
+    _last_displayed_layer = None
+    _paused_layer = None
+    _resume_started_at = None
 
 
 def _layer_from_z_position(
     z_pos_mm: Optional[float],
     layer_height_mm: float,
     layer_count: int,
-    total_bytes: int,
     byte_layer: int,
 ) -> Optional[int]:
     """Derive the layer being exposed from Z, or None if Z can't tell us.
@@ -79,11 +85,7 @@ def _layer_from_z_position(
       exposing it. One layer of slack, as on a Mars 3 the position sometimes
       lags by that much.
     """
-    global _last_z_layer, _last_z_layer_at, _last_z_total_bytes
-
-    if _last_z_total_bytes != total_bytes:
-        reset_progress_tracking()
-        _last_z_total_bytes = total_bytes
+    global _last_z_layer, _last_z_layer_at
 
     if z_pos_mm is None or z_pos_mm <= 0 or layer_height_mm <= 0:
         return _last_z_layer
@@ -122,6 +124,93 @@ def _layer_from_byte_offset(current_byte: int, end_byte_offsets: Sequence[int]) 
         if current_byte <= end_byte:
             return i + 1
     return len(end_byte_offsets)
+
+
+def _estimate_print_layer(
+    status: PrintStatus,
+    selected_file: str,
+    layer_height_mm: float,
+    layer_count: int,
+    byte_layer: int,
+) -> Tuple[int, Optional[int]]:
+    """Keep parked/returning Z out of the layer estimator.
+
+    M4000 is not an actual layer counter. In particular, a printer may
+    report PRINTING as soon as Resume is accepted, before lowering the
+    plate back to the exposure position.
+    """
+    global _tracked_job, _last_displayed_layer, _paused_layer, _resume_started_at
+    global _last_z_layer, _last_z_layer_at
+
+    job = (selected_file, status.total_bytes or 0)
+    if job != _tracked_job or status.state == PrinterState.STARTING_PRINT:
+        reset_progress_tracking()
+        _tracked_job = job
+
+    if status.state == PrinterState.STARTING_PRINT:
+        _last_displayed_layer = 1
+        return 1, None
+
+    if status.state == PrinterState.PAUSED:
+        if _paused_layer is None:
+            _paused_layer = _last_displayed_layer or byte_layer
+        # Do not feed the raised build plate into Z tracking, or let time
+        # spent paused increase the maximum possible number of new layers.
+        _resume_started_at = None
+        _last_displayed_layer = _paused_layer
+        return _paused_layer, None
+
+    if _paused_layer is not None:
+        now = time.monotonic()
+        if _resume_started_at is None:
+            _resume_started_at = now
+
+        elapsed = max(0.0, now - _resume_started_at)
+        z = status.z_pos_mm
+        # During resume, accept a candidate only if it is realistically
+        # reachable from the pre-pause layer. Keep the parked-Z guard even
+        # after an extended pause (or a gap between paused polls).
+        highest_possible = min(
+            _paused_layer + 1 + int(elapsed * _MAX_LAYERS_PER_SEC),
+            byte_layer + 1,
+            layer_count,
+        )
+        usable_z = z is not None and z > 0 and layer_height_mm > 0
+        if z is not None and usable_z:
+            layer_float = z / layer_height_mm
+            nearest = round(layer_float)
+            plausible = (
+                abs(layer_float - nearest) <= _Z_LAYER_TOLERANCE
+                and 1 <= nearest <= highest_possible
+            )
+        else:
+            plausible = False
+
+        if not plausible:
+            # A visibly raised plate is not a reason to jump to the
+            # read-ahead byte estimate. Only use that fallback when Z is
+            # unavailable for a prolonged interval.
+            current_layer = (
+                byte_layer
+                if not usable_z and elapsed > _Z_LAYER_MAX_AGE_SECS
+                else _paused_layer
+            )
+            _last_displayed_layer = current_layer
+            return current_layer, None
+
+        # Re-anchor on the first credible exposure position. This also
+        # permits correction of an erroneously high pre-pause estimate.
+        _paused_layer = None
+        _resume_started_at = None
+        _last_z_layer = None
+        _last_z_layer_at = 0.0
+
+    z_layer = _layer_from_z_position(
+        status.z_pos_mm, layer_height_mm, layer_count, byte_layer
+    )
+    current_layer = z_layer if z_layer is not None else byte_layer
+    _last_displayed_layer = current_layer
+    return current_layer, z_layer
 
 
 @api.errorhandler(MarinerException)
@@ -196,17 +285,13 @@ def print_status() -> Union[str, Response]:
             byte_layer = _layer_from_byte_offset(
                 current_byte, sliced_model_file.end_byte_offset_by_layer
             )
-            z_layer: Optional[int] = None
-            if print_status.state in (PrinterState.PRINTING, PrinterState.PAUSED):
-                z_layer = _layer_from_z_position(
-                    print_status.z_pos_mm,
-                    layer_height_mm,
-                    layer_count,
-                    print_status.total_bytes or 0,
-                    byte_layer,
-                )
-
-            current_layer = z_layer if z_layer is not None else byte_layer
+            current_layer, z_layer = _estimate_print_layer(
+                print_status,
+                selected_file,
+                layer_height_mm,
+                layer_count,
+                byte_layer,
+            )
 
             progress = 100.0 * (current_layer - 1) / layer_count
 
