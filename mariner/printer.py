@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -29,10 +30,13 @@ class PrintStatus:
     current_byte: Optional[int] = None
     total_bytes: Optional[int] = None
     z_pos_mm: Optional[float] = None
+    status_confirmed: bool = True
 
 
 class ChiTuPrinter:
     _serial_port: serial.Serial
+    # All HTTP, SDCP, UVTools and background history transactions share one UART.
+    _session_lock = threading.RLock()
     # Track serial / printer connection status to allow disconnects
     _is_connected = False
 
@@ -61,7 +65,12 @@ class ChiTuPrinter:
             self._serial_port.close()
 
     def __enter__(self) -> "ChiTuPrinter":
-        self.open()
+        self._session_lock.acquire()
+        try:
+            self.open()
+        except BaseException:
+            self._session_lock.release()
+            raise
         return self
 
     def __exit__(
@@ -70,7 +79,10 @@ class ChiTuPrinter:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> bool:
-        self.close()
+        try:
+            self.close()
+        finally:
+            self._session_lock.release()
         return False
 
     def get_firmware_version(self) -> str:
@@ -111,7 +123,7 @@ class ChiTuPrinter:
                 return PrintStatus(state=PrinterState.CLOSED)
             if match is None:
                 if "ok" in data:
-                    return PrintStatus(state=PrinterState.IDLE)
+                    return PrintStatus(state=PrinterState.IDLE, status_confirmed=False)
                 logger.warning(
                     "M4000 returned no parseable status payload; "
                     "treating printer as CLOSED. last_response=%r",

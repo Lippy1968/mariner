@@ -244,8 +244,7 @@ Troubleshooting SDCP
    it.
 
 **Print history is missing jobs.**
-   History is built by watching the printer, and status polling only runs while
-   a client is connected. A print started with no client connected is not
-   recorded. History is also written into the cache directory by default, which
-   is often cleared on reboot; point ``history_path`` somewhere durable to keep
-   it.
+   The independent history monitor polls while Mariner is running; jobs that
+   occur entirely between polls may not be observed. The History page shows
+   retained records and the printer's inferred outcome. Check configured
+   history limits, storage permissions, and that history is enabled.

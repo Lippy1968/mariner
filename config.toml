@@ -41,3 +41,11 @@ port = 5000
 # Directory in which cached information such as file metadata and thumbnails
 # will be stored
 directory = "/tmp/mariner/"
+
+# Print history is recorded independently of web and slicer connections.
+[sdcp]
+history_enabled = true
+history_limit = 1000
+# Debian/RPM: defaults to /var/lib/mariner-history/sdcp_history.json.
+# Set an absolute path owned by the Mariner service to override.
+# history_path = "/var/lib/mariner-history/sdcp_history.json"

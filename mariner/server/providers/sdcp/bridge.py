@@ -406,6 +406,10 @@ class PrinterBridge:
             with self._lock:
                 with ChiTuPrinter() as printer:
                     getattr(printer, action)()
+                    if action == "stop_printing":
+                        from mariner.server.history import note_cancel_requested
+
+                        note_cancel_requested()
         except _TRANSIENT_ERRORS as exc:
             logger.warning("SDCP: %s failed: %s", action, exc)
             return int(constants.PrintCtrlAck.BUSY)

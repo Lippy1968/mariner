@@ -560,6 +560,9 @@ def printer_command(command: str) -> Union[str, Response]:
             printer.resume_printing()
         elif printer_command == PrinterCommand.CANCEL_PRINT:
             printer.stop_printing()
+            from mariner.server.history import note_cancel_requested
+
+            note_cancel_requested()
         elif printer_command == PrinterCommand.REBOOT:
             printer.reboot()
         return jsonify({"success": True})

@@ -17,7 +17,8 @@ from pyre_extensions import none_throws
 from mariner import config
 from mariner.server.providers.sdcp import constants, identity, messages
 from mariner.server.providers.sdcp.bridge import PrinterBridge
-from mariner.server.providers.sdcp.history import HistoryStore, TaskStatus
+from mariner.server.history import get_history_store
+from mariner.server.providers.sdcp.history import HistoryStore
 from mariner.server.providers.sdcp.uploads import UploadManager
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -25,10 +26,6 @@ logger: logging.Logger = logging.getLogger(__name__)
 # aiohttp rejects bodies over client_max_size. Chunks are ~1MB plus multipart
 # overhead; allow generous headroom for clients that use a larger packet size.
 MAX_UPLOAD_BODY: int = 16 * 1024 * 1024
-
-# Consecutive non-printing status samples required before a history task is
-# closed. Guards against a transient serial failure, which reads as idle.
-IDLE_SAMPLES_BEFORE_CLOSE: int = 2
 
 
 class _DiscoveryProtocol(asyncio.DatagramProtocol):
@@ -68,13 +65,8 @@ class SDCPService:
         self._thread: Optional[threading.Thread] = None
         self._last_status: Optional[Dict[str, Any]] = None
         self._name_override: Optional[str] = None
-        self._idle_observations: int = 0
-        self._history: Optional[HistoryStore] = None
-        if config.get_sdcp_history_enabled():
-            self._history = HistoryStore(
-                config.get_sdcp_history_path(),
-                limit=config.get_sdcp_history_limit(),
-            )
+        # The independent monitor owns the shared store; SDCP only reads it.
+        self._history: Optional[HistoryStore] = get_history_store()
 
     # -- lifecycle ------------------------------------------------------
 
@@ -408,40 +400,7 @@ class SDCPService:
         payload = await self._in_executor(
             lambda: self._bridge.snapshot_status(transferring=transferring)
         )
-        self._record_history(payload)
         return payload
-
-    def _record_history(self, payload: Dict[str, Any]) -> None:
-        """Open, advance, and close history tasks from an observed status.
-
-        This is the only place prints are noticed, and it runs on the same
-        cadence as status polling, so prints started while no client is
-        connected are not recorded.
-        """
-        history = self._history
-        if history is None:
-            return
-        info = payload.get("PrintInfo") or {}
-        filename = str(info.get("Filename") or "")
-        printing = int(constants.MachineStatus.PRINTING) in (
-            payload.get("CurrentStatus") or []
-        )
-
-        if printing and filename:
-            self._idle_observations = 0
-            total = int(info.get("TotalLayer") or 0)
-            history.start_task(filename, total)
-            history.update_progress(filename, int(info.get("CurrentLayer") or 0), total)
-            return
-
-        # A serial read that fails is reported as idle, so closing on the
-        # first non-printing sample would split one print into several tasks
-        # whenever the link blips. Require a couple in a row.
-        self._idle_observations += 1
-        if self._idle_observations >= IDLE_SAMPLES_BEFORE_CLOSE:
-            # Mariner cannot see the difference between a finished print and
-            # a cancelled one, so the store infers it from layers reached.
-            history.finish_task(TaskStatus.STOPPED)
 
     async def _attributes_payload(self) -> Dict[str, Any]:
         payload = await self._in_executor(self._bridge.snapshot_attributes)

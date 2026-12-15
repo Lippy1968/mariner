@@ -1,5 +1,5 @@
 import { Link, useLocation } from "react-router-dom";
-import { Printer, FolderOpen } from "lucide-react";
+import { Printer, FolderOpen, History } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PowerMenu } from "@/components/PowerMenu";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -7,6 +7,7 @@ import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 const navItems = [
   { to: "/", label: "Dashboard", icon: Printer },
   { to: "/files", label: "Files", icon: FolderOpen },
+  { to: "/history", label: "History", icon: History },
 ];
 
 export function AppNav() {
@@ -31,6 +32,7 @@ export function AppNav() {
               <Link
                 key={item.to}
                 to={item.to}
+                aria-label={item.label}
                 className={cn(
                   "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
                   isActive

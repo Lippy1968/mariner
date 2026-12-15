@@ -152,23 +152,25 @@ reports failure.
 Print history
 ^^^^^^^^^^^^^
 
-Mariner keeps no record of past prints on its own, so the provider builds one
-by watching the printer. A task opens when a print is first observed running
-and closes when the printer goes idle. Each task carries the model preview
-Mariner already renders for the web interface, served from the same port as
-the rest of the service, so clients that show a job history display the model
-image alongside it.
+The **History** page in the web interface lists observed jobs, start and end
+dates, duration (including pauses), outcome, and per-file attempt and likely
+completion counts. It supports filename search, outcome filtering and CSV
+export. Counts refer to retained records, not lifetime totals.
 
-History is written to disk as JSON and bounded to the most recent entries, so
-it survives a restart without growing without limit.
+A background monitor polls printer status approximately every five seconds,
+even when no browser or SDCP client is connected. The monitor and all control
+clients share a UART transaction lock. SDCP clients read the same history
+store; they no longer maintain a separate history.
 
-Two things follow from history being observation driven:
-
-* Prints started while no client is connected are not recorded, because
-  status polling only runs when somebody is listening.
-* Mariner cannot tell a finished print from a cancelled one over the serial
-  link, so a task that reached its final layer is recorded as completed and
-  anything that stopped earlier is recorded as stopped.
+History is saved as bounded JSON outside the temporary cache. A job is
+recorded when observed, so extremely short jobs between polls can be missed
+and successive runs of the same file without an observed idle interval may
+be counted as one. Dates are approximate. A disconnected or malformed response does not end
+a job. Explicit remote cancellation is recorded separately. Firmware does not
+provide a definitive success notification: final-layer and file position
+evidence is shown as **Likely completed**, and other endings as **Stopped /
+unknown**. The physical model cannot be inspected by this software. Older
+imported records may use the previous byte-position heuristic.
 
 A task's thumbnail is left empty once its file is deleted, rather than
 pointing at an address that would fail to load.
@@ -199,13 +201,15 @@ SDCP needs no configuration, but every value can be pinned in
    server_port = 3030
    poll_interval_secs = 3.0
    history_enabled = true    # set false to record no print history
-   history_limit = 50        # most recent tasks kept
-   history_path = ""         # defaults into the cache directory
+   history_limit = 1000      # most recent tasks kept
+   history_path = ""         # defaults to the persistent state directory
 
 .. note::
-   ``history_path`` defaults inside the cache directory, which is often
-   ``/tmp`` and therefore cleared on reboot. Point it somewhere durable if
-   you want print history to outlive a restart.
+   Packaged installations use ``/var/lib/mariner-history/sdcp_history.json``.
+   Other installations use ``MARINER_HISTORY_DIR`` or the user's state directory.
+   Mount ``/var/lib/mariner-history`` as a persistent volume in Docker. An old
+   default cache history is copied if still present and the new file is absent.
+   An explicitly configured ``history_path`` remains unchanged.
 
 The mainboard ID is derived from the host's machine-id so it stays stable
 across restarts, which is what lets clients remember the printer. Pin
@@ -217,8 +221,8 @@ across restarts, which is what lets clients remember the printer. Pin
    Mariner logs an error and continues serving the web interface normally.
 
 .. note::
-   Status polling only runs while a client is connected, because it shares the
-   serial link with the web interface.
+   SDCP broadcast polling runs while a client is connected. The independent
+   print history monitor runs in the background when history is enabled.
 
 
 How it works

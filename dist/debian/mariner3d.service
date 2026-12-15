@@ -3,9 +3,10 @@ Description=mariner3d Printer Controller
 
 [Service]
 User=mariner
-StateDirectory=mariner-upload
+StateDirectory=mariner-upload mariner-history
 StateDirectoryMode=0700
 Environment=TMPDIR=/var/lib/mariner-upload
+Environment=MARINER_HISTORY_DIR=/var/lib/mariner-history
 ExecStart=/usr/bin/mariner
 ExecReload=/bin/kill -HUP $MAINPID
 

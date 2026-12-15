@@ -215,6 +215,9 @@ class UVToolsProvider(NetworkPrintProvider):
     def _stop_print(self, filename: str = "") -> Union[str, Response]:
         with ChiTuPrinter() as printer:
             printer.stop_printing()
+            from mariner.server.history import note_cancel_requested
+
+            note_cancel_requested()
         logger.info("UVTools stop")
         return jsonify({"success": True})
 

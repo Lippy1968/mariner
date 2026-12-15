@@ -10,6 +10,23 @@ export interface PrintStatusResponse {
   time_left_secs?: number;
 }
 
+export type PrintOutcome = "active" | "likely_completed" | "cancelled" | "unknown";
+
+export interface PrintHistoryJob {
+  id: string;
+  filename: string;
+  started_at: number;
+  ended_at: number | null;
+  outcome: PrintOutcome;
+  observed_layers: number;
+  total_layers: number;
+}
+
+export interface PrintHistoryResponse {
+  enabled: boolean;
+  jobs: PrintHistoryJob[];
+}
+
 export interface FileEntry {
   filename: string;
   path: string;
@@ -60,6 +77,10 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  async printHistory(): Promise<PrintHistoryResponse> {
+    return apiFetch<PrintHistoryResponse>("/api/print_history");
+  },
+
   async printStatus(): Promise<PrintStatusResponse> {
     return apiFetch<PrintStatusResponse>("/api/print_status");
   },

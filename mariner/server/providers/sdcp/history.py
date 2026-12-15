@@ -1,11 +1,12 @@
 """Print task history backing SDCP commands 320 and 321.
 
-Mariner itself keeps no record of past prints, so the provider observes them:
-a task opens when a print starts and closes when the printer goes idle. The
+The shared Mariner history monitor observes prints: a task opens when a print
+starts and closes when the printer goes idle. The
 store is persisted as JSON so history survives a restart, and bounded so it
 cannot grow without limit.
 """
 
+import copy
 import json
 import logging
 import os
@@ -59,11 +60,12 @@ class HistoryStore:
     # Newest first, matching the ordered list command 320 expects.
     _tasks: List[TaskRecord]
 
-    def __init__(self, path: Path, limit: int = 50) -> None:
+    def __init__(self, path: Path, limit: int = 1000) -> None:
         self._path = path
         self._limit = max(1, limit)
         self._lock = threading.Lock()
         self._tasks = []
+        self._dirty: bool = False
         self._load()
 
     def _trim(self) -> None:
@@ -90,7 +92,18 @@ class HistoryStore:
             if not isinstance(entry, dict):
                 continue
             try:
-                loaded.append(TaskRecord(**entry))
+                task = TaskRecord(**entry)
+                if (
+                    isinstance(task.filename, str)
+                    and isinstance(task.task_id, str)
+                    and isinstance(task.begin_time, int)
+                    and isinstance(task.end_time, int)
+                    and isinstance(task.extra, dict)
+                    and isinstance(task.total_layer, int)
+                    and isinstance(task.already_print_layer, int)
+                    and isinstance(task.status, int)
+                ):
+                    loaded.append(task)
             except TypeError:
                 # A record written by a different version; skip rather than
                 # throw the whole history away.
@@ -102,12 +115,21 @@ class HistoryStore:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps([asdict(t) for t in self._tasks], indent=2),
-                encoding="utf-8",
-            )
+            with tmp.open("w", encoding="utf-8") as stream:
+                json.dump([asdict(t) for t in self._tasks], stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, self._path)
+            # Persist the rename as well on Linux (Debian/RPM/Docker).
+            if hasattr(os, "O_DIRECTORY"):
+                fd = os.open(self._path.parent, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self._dirty = False
         except OSError as exc:
+            self._dirty = True
             logger.warning("SDCP: could not persist history: %s", exc)
 
     # -- lifecycle ------------------------------------------------------
@@ -125,7 +147,7 @@ class HistoryStore:
                         self._save_locked()
                     return open_task.task_id
                 # A different file started without us seeing the old one end.
-                self._close_locked(open_task, TaskStatus.OTHER)
+                self._close_locked(open_task, TaskStatus.OTHER, infer_completion=False)
 
             record = TaskRecord(
                 task_id=uuid.uuid4().hex,
@@ -139,7 +161,15 @@ class HistoryStore:
             logger.info("SDCP: opened history task for %s", filename)
             return record.task_id
 
-    def update_progress(self, filename: str, layer: int, total_layer: int) -> None:
+    def update_progress(
+        self,
+        filename: str,
+        layer: int,
+        total_layer: int,
+        *,
+        completion_observed: bool = False,
+        persist: bool = True,
+    ) -> None:
         with self._lock:
             task = self._open_task_locked()
             if task is None or task.filename != filename:
@@ -151,31 +181,56 @@ class HistoryStore:
             if total_layer and total_layer != task.total_layer:
                 task.total_layer = total_layer
                 changed = True
-            if changed:
+            if completion_observed and not task.extra.get("completion_observed"):
+                task.extra["completion_observed"] = True
+                changed = True
+            if persist and (changed or self._dirty):
+                self._save_locked()
+            elif changed:
+                self._dirty = True
+
+    def mark_cancel_requested(self) -> None:
+        with self._lock:
+            task = self._open_task_locked()
+            if task is not None:
+                task.extra["cancel_requested"] = True
                 self._save_locked()
 
-    def finish_task(self, status: int) -> None:
+    def finish_task(self, status: int, *, infer_completion: bool = True) -> None:
         """Close the open task, if any, with *status*."""
         with self._lock:
             task = self._open_task_locked()
             if task is None:
                 return
-            self._close_locked(task, status)
+            self._close_locked(task, status, infer_completion=infer_completion)
             self._save_locked()
             logger.info(
                 "SDCP: closed history task for %s (status %s)", task.filename, status
             )
 
-    def _close_locked(self, task: TaskRecord, status: int) -> None:
+    def _close_locked(
+        self, task: TaskRecord, status: int, *, infer_completion: bool = True
+    ) -> None:
         task.end_time = int(time.time())
-        # A print that reached its last layer completed; anything else that
-        # stopped early is recorded as stopped rather than completed.
-        if status == TaskStatus.COMPLETED or (
-            task.total_layer and task.already_print_layer >= task.total_layer
+        if task.extra.get("cancel_requested"):
+            task.status = TaskStatus.STOPPED
+        elif status == TaskStatus.COMPLETED or (
+            infer_completion
+            and task.total_layer
+            and task.already_print_layer >= task.total_layer
         ):
             task.status = TaskStatus.COMPLETED
         else:
             task.status = status
+
+    def open_record(self) -> Optional[TaskRecord]:
+        with self._lock:
+            return copy.deepcopy(self._open_task_locked())
+
+    def records(self) -> List[TaskRecord]:
+        """Copy the current history under its lock for safe API/monitor reads."""
+        with self._lock:
+            return copy.deepcopy(self._tasks)
 
     def _open_task_locked(self) -> Optional[TaskRecord]:
         for task in self._tasks:

@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, MutableMapping, Optional, Sequence
@@ -182,16 +183,18 @@ def get_sdcp_history_enabled() -> bool:
 
 
 def get_sdcp_history_limit() -> int:
-    return int(_sdcp_config().get("history_limit", 50))
+    return int(_sdcp_config().get("history_limit", 1000))
 
 
 def get_sdcp_history_path() -> Path:
-    """Where print task history is persisted.
-
-    Defaults into the cache directory, which is often tmpfs, so history is
-    lost on reboot unless this is pointed somewhere durable.
-    """
+    """Store job history outside the temporary file cache."""
     configured = _sdcp_config().get("history_path")
     if configured:
         return Path(str(configured))
-    return Path(get_cache_directory()) / "sdcp_history.json"
+    directory = os.environ.get("MARINER_HISTORY_DIR")
+    if directory:
+        return Path(directory) / "sdcp_history.json"
+    state_home = Path(
+        os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
+    )
+    return state_home / "mariner" / "sdcp_history.json"

@@ -33,6 +33,8 @@ COPY --from=frontend-builder /build/frontend/dist /opt/venvs/mariner3d/dist
 COPY config.toml /etc/mariner/config.toml
 COPY LICENSE.txt /usr/share/doc/mariner3d/LICENSE.txt
 
+RUN mkdir -p /var/lib/mariner-history && chown mariner:mariner /var/lib/mariner-history
+ENV MARINER_HISTORY_DIR=/var/lib/mariner-history
 ENV PATH="/opt/venvs/mariner3d/bin:${PATH}"
 
 EXPOSE 5000
